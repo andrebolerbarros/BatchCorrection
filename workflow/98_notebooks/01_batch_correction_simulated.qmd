@@ -1,0 +1,306 @@
+---
+title: "Batch correction by regression: a worked example on simulated RNA-seq counts"
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## Overview
+
+Samples in a bulk RNA-seq study are often processed in several batches (different
+sequencing runs, datasets, or days). Batch can shift expression as strongly as the
+biology of interest, and it will dominate a PCA if it is not dealt with.
+
+This notebook uses **simulated counts with a known batch effect and a known
+biological effect** to show:
+
+1. what a batch effect looks like before correction;
+2. how to remove it by regression, keeping the biological covariate (the approach
+   behind `limma::removeBatchEffect()`), implemented by hand so the design matrix is explicit;
+3. that the hand-made version reproduces `removeBatchEffect()`;
+4. the case where correction **cannot** work: batch fully confounded with condition.
+
+Everything is simulated inside this notebook (seeded), so no data files are needed.
+
+```{r}
+#| label: setup
+library(edgeR)
+library(limma)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(patchwork)
+
+set.seed(42)
+theme_set(theme_bw(base_size = 11))
+pal_batch <- c(A = "#1b9e77", B = "#d95f02", C = "#7570b3")
+pal_cond  <- c(Control = "grey40", Treated = "#e7298a")
+```
+
+## 1. Simulate counts
+
+Counts for gene *g* in sample *j* are negative-binomial. On the log2 scale the mean is
+
+$$
+\log_2 \mu_{gj} = \log_2 m_g \;+\; \beta^{\text{cond}}_g \,\mathbb{1}[\text{Treated}_j] \;+\; \beta^{\text{batch}}_{g,b(j)} \;+\; \log_2 s_j
+$$
+
+with a gene baseline $m_g$, a condition effect on 10% of genes, a batch shift on 70% of
+genes (a different shift per batch), and a per-sample library-size factor $s_j$.
+
+```{r}
+#| label: simulate
+simulate_counts <- function(meta, n_genes = 3000, phi = 0.1, seed = 1) {
+  set.seed(seed)
+  n <- nrow(meta)
+
+  base <- rlnorm(n_genes, meanlog = log(50), sdlog = 1.2)            # gene baselines
+  de   <- rbinom(n_genes, 1, 0.10) == 1                              # truly DE genes
+  lfc  <- ifelse(de, sample(c(-1, 1), n_genes, TRUE) * runif(n_genes, 0.8, 1.5), 0)
+
+  batches <- levels(meta$Batch)
+  batch_eff <- sapply(batches, function(b) {
+    rnorm(n_genes, 0, 0.7) * (runif(n_genes) < 0.7)                  # log2 shift per gene
+  })
+  colnames(batch_eff) <- batches
+
+  size <- runif(n, 0.7, 1.3)                                         # library sizes
+  log2mu <- log2(base) +
+    outer(lfc, as.numeric(meta$Condition == "Treated")) +
+    batch_eff[, as.character(meta$Batch)] +
+    rep(log2(size), each = n_genes)
+
+  counts <- matrix(rnbinom(n_genes * n, mu = 2^log2mu, size = 1 / phi),
+                   nrow = n_genes,
+                   dimnames = list(sprintf("gene%04d", seq_len(n_genes)), meta$Sample))
+  list(counts = counts, meta = meta, de = de, lfc = lfc)
+}
+
+# Balanced design: every batch contains both conditions (4 samples per cell)
+meta_bal <- expand.grid(Replicate = 1:4,
+                        Condition = c("Control", "Treated"),
+                        Batch     = c("A", "B", "C")) |>
+  mutate(Condition = factor(Condition, levels = c("Control", "Treated")),
+         Batch     = factor(Batch),
+         Sample    = sprintf("S%02d_%s_%s", row_number(), Batch, Condition))
+
+sim_bal <- simulate_counts(meta_bal, seed = 42)
+dim(sim_bal$counts)
+table(meta_bal$Batch, meta_bal$Condition)
+```
+
+## 2. Before correction
+
+`voom()` turns raw counts into log2-CPM values with precision weights. PCA on these
+values shows what dominates the data.
+
+```{r}
+#| label: before
+to_voom <- function(counts, design) {
+  d <- calcNormFactors(DGEList(counts))
+  voom(d, design, plot = FALSE)
+}
+
+pca_df <- function(E, meta) {
+  p <- prcomp(t(E))
+  ve <- 100 * p$sdev^2 / sum(p$sdev^2)
+  list(scores = bind_cols(meta, as.data.frame(p$x[, 1:5])), ve = ve)
+}
+
+plot_pca <- function(pc, title) {
+  ve <- pc$ve
+  ggplot(pc$scores, aes(PC1, PC2, colour = Batch, shape = Condition)) +
+    geom_point(size = 3) +
+    scale_colour_manual(values = pal_batch) +
+    labs(title = title,
+         x = sprintf("PC1 (%.0f%%)", ve[1]), y = sprintf("PC2 (%.0f%%)", ve[2]))
+}
+
+mm_cond <- model.matrix(~ Condition, data = meta_bal)
+v_bal <- to_voom(sim_bal$counts, mm_cond)
+pc_before <- pca_df(v_bal$E, meta_bal)
+plot_pca(pc_before, "Before correction")
+```
+
+Samples cluster by batch (colour), not by condition (shape).
+
+## 3. Correction by regression
+
+The idea: fit one linear model per gene containing **both** the covariates to keep and
+the batch covariates, then subtract only the fitted batch part.
+
+1. Build a design matrix for the covariates to keep (`mmkeep`) and one for the batch (`mmbatch`).
+2. Fit `lmFit()` on the combined design.
+3. Take the batch coefficients and subtract `mmbatch %*% t(beta_batch)` from the data.
+
+Batch is coded against a reference level (batch A), so the corrected data are expressed
+on the scale of batch A and no coefficient is aliased.
+
+```{r}
+#| label: manual
+correct_batch <- function(E, meta, keep = "Condition", batch = "Batch", weights = NULL) {
+  mmkeep  <- model.matrix(reformulate(keep,  intercept = FALSE), data = meta)
+  # drop the intercept-like first column of the batch design: batch levels are
+  # coded as differences from the reference level (the first level)
+  mmbatch <- model.matrix(reformulate(batch), data = meta)[, -1, drop = FALSE]
+  mm <- cbind(mmkeep, mmbatch)
+
+  fit  <- lmFit(E, mm, weights = weights)
+  beta <- fit$coefficients[, colnames(mmbatch), drop = FALSE]
+  beta[is.na(beta)] <- 0                      # aliased coefficients: no batch effect removed
+  E - beta %*% t(mmbatch)
+}
+
+E_manual_w  <- correct_batch(v_bal$E, meta_bal, weights = v_bal$weights)  # voom weights
+E_manual_uw <- correct_batch(v_bal$E, meta_bal)                           # unweighted
+```
+
+### Check against `limma::removeBatchEffect()`
+
+```{r}
+#| label: check
+E_rbe <- removeBatchEffect(v_bal$E, batch = meta_bal$Batch, design = mm_cond)
+
+# After subtracting the batch part, the data are only defined up to a constant per gene,
+# because the batch reference level is arbitrary. Compare after centring each gene.
+center <- function(x) x - rowMeans(x)
+tibble(
+  comparison = c("manual (unweighted) vs removeBatchEffect",
+                 "manual (voom-weighted) vs removeBatchEffect"),
+  max_abs_difference = c(max(abs(center(E_manual_uw) - center(E_rbe))),
+                         max(abs(center(E_manual_w)  - center(E_rbe))))
+)
+```
+
+The unweighted manual version is the same linear model as `removeBatchEffect()`, so the
+difference is numerical noise. Using the `voom` precision weights changes the batch
+estimates modestly, which is the only reason the weighted version differs.
+
+### After correction
+
+```{r}
+#| label: after
+#| fig-width: 10
+#| fig-height: 4
+pc_after <- pca_df(E_manual_w, meta_bal)
+plot_pca(pc_before, "Before correction") + plot_pca(pc_after, "After correction") +
+  plot_layout(guides = "collect")
+```
+
+### How much of each PC is batch, and how much is condition?
+
+```{r}
+#| label: r2
+r2_table <- function(pc, label) {
+  sc <- pc$scores
+  purrr_r2 <- function(pcname, var) {
+    summary(lm(sc[[pcname]] ~ sc[[var]]))$r.squared
+  }
+  expand.grid(PC = paste0("PC", 1:3), Variable = c("Batch", "Condition"),
+              stringsAsFactors = FALSE) |>
+    rowwise() |>
+    mutate(R2 = purrr_r2(PC, Variable), Stage = label) |>
+    ungroup()
+}
+
+bind_rows(r2_table(pc_before, "Before"), r2_table(pc_after, "After")) |>
+  mutate(Stage = factor(Stage, levels = c("Before", "After"))) |>
+  ggplot(aes(PC, R2, fill = Variable)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~ Stage) +
+  scale_fill_manual(values = c(Batch = "#d95f02", Condition = "#e7298a")) +
+  labs(y = expression(R^2~"of PC explained by variable"))
+```
+
+After correction the first PCs are no longer explained by batch, and the condition
+signal is preserved (it is the part of the model that was **not** subtracted).
+
+## 4. When it cannot work: batch confounded with condition
+
+If every Control sample was run in batch A and every Treated sample in batch B, the
+batch and the condition are the same variable. The model cannot tell them apart, and
+the "batch effect" it removes **includes the biology**.
+
+limma warns "Coefficients not estimable: BatchB" for this design: the `BatchB` column is
+identical to the `ConditionTreated` column, so the model cannot give it its own coefficient.
+
+```{r}
+#| label: confounded
+meta_conf <- data.frame(Replicate = 1:12,
+                        Condition = factor(rep(c("Control", "Treated"), each = 12),
+                                           levels = c("Control", "Treated")),
+                        Batch     = factor(rep(c("A", "B"), each = 12)))
+meta_conf$Sample <- sprintf("S%02d_%s_%s", seq_len(nrow(meta_conf)),
+                            meta_conf$Batch, meta_conf$Condition)
+
+sim_conf <- simulate_counts(meta_conf, seed = 7)
+v_conf <- to_voom(sim_conf$counts, model.matrix(~ Condition, data = meta_conf))
+
+mmbatch_conf <- model.matrix(~ Batch, data = meta_conf)[, -1, drop = FALSE]
+mmkeep_conf  <- model.matrix(~ 0 + Condition, data = meta_conf)
+fit_conf <- lmFit(v_conf$E, cbind(mmkeep_conf, mmbatch_conf))
+c(aliased_coefficients = sum(is.na(fit_conf$coefficients)))
+```
+
+```{r}
+#| label: confounded-result
+#| fig-width: 11
+#| fig-height: 4
+# Option 1: tell the model to keep Condition. Batch and condition are aliased, so the
+# batch coefficient is NA, set to zero by correct_batch(): nothing is removed.
+E_conf_keep <- correct_batch(v_conf$E, meta_conf)
+
+# Option 2: ignore Condition and remove batch only. Batch *is* condition here,
+# so this removes the biology.
+E_conf_drop <- removeBatchEffect(v_conf$E, batch = meta_conf$Batch)
+
+# Treated - Control difference for the truly DE genes
+effect <- function(E) rowMeans(E[, meta_conf$Condition == "Treated"]) -
+                       rowMeans(E[, meta_conf$Condition == "Control"])
+
+tibble(true_lfc = sim_conf$lfc,
+       `no correction`                 = effect(v_conf$E),
+       `keep Condition (batch aliased)` = effect(E_conf_keep),
+       `batch only (ignores Condition)` = effect(E_conf_drop))[sim_conf$de, ] |>
+  pivot_longer(-true_lfc, names_to = "Approach", values_to = "estimated") |>
+  mutate(Approach = factor(Approach, levels = unique(Approach))) |>
+  ggplot(aes(true_lfc, estimated)) +
+  geom_point(alpha = 0.4) +
+  geom_abline(slope = 1, intercept = 0, colour = "red") +
+  facet_wrap(~ Approach) +
+  labs(x = "true log2 fold change", y = "estimated Treated - Control")
+```
+
+Even without correction, the estimates scatter widely around the true values (red line),
+because each gene's batch shift is added to its condition effect. Because batch and
+condition are the same variable here, there is no way to separate the technical shift
+from the biology: either the model cannot remove the batch effect
+(option 1, where the batch coefficient is aliased), or it removes the biology together
+with it (option 2). The remedy is in the experimental design, not in the analysis:
+put every condition in every batch.
+
+## 5. Practical notes
+
+- `voom()` expects **raw counts**. Giving it normalised or already-transformed values gives
+  incorrect weights.
+- Corrected log2 values are good for visualisation and clustering. For differential
+  expression, include the batch term in the model rather than testing on corrected data;
+  this keeps the degrees of freedom honest.
+- Batch must be estimated from the data, so it needs several samples per batch. Batches
+  with one sample cannot be separated from that sample's own noise.
+- The corrected matrix can be back-transformed with `2^x`, but any offset used to match the
+  original scale is a convention, and the result is no longer counts.
+- Alternatives not run here: ComBat/ComBat-seq (`sva`), RUV, and including batch as a random
+  effect.
+
+## Session info
+
+```{r}
+#| label: session
+sessionInfo()
+```

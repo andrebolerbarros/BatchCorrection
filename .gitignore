@@ -1,0 +1,21 @@
+# Local-only notebooks, not part of this repository
+workflow/98_notebooks/BatchCorrection_*.qmd
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
+
+# R / Quarto
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+_site/
+_freeze/
+.quarto/
+*_files/
